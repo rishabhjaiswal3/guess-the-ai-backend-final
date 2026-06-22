@@ -368,6 +368,8 @@ async function handleNewUserCreation(context) {
 
   if (context.externalWalletAddress && isAddress(context.externalWalletAddress)) {
     recordUserRegistration({ walletAddress: context.externalWalletAddress, username }).catch((e) => console.error("onchain register error:", e));
+  } else if (walletToCreate && isAddress(walletToCreate)) {
+    recordUserRegistration({ walletAddress: walletToCreate, username }).catch((e) => console.error("onchain register error:", e));
   }
 
   await upsertDailyLogin(walletToCreate, context.now);

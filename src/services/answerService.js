@@ -12,7 +12,7 @@ import {
 } from './answerHandler.js';
 import { getGateUserRedis, updateGateUserScoreRedis } from './gate.js';
 import { loadSession, startSession } from './sessionService.js';
-import { recordAnswerSubmissionHash, recordSeasonScore } from '../lib/onchain/index.js';
+import { recordAnswerSubmissionHash, recordSeasonScore, ensureSessionOnChain } from '../lib/onchain/index.js';
 import { toQuestionId, extractTransactionHash } from '../utils/crypto.js';
 import { publishDaAnswerGatewayEvent } from './daGateway.js';
 import { attachContestRewardToResponse } from './highwayHustleContestService.js';
@@ -157,17 +157,29 @@ async function updateGateStats(walletAddress, response) {
  * @param {Object} params - { primaryHash, answer, isCorrect, profile }
  */
 export function recordModeAnswerOnchain(walletAddress, params) {
-  void recordModeAnswerOnchainImpl(walletAddress, params).catch((error) => {
+  return recordModeAnswerOnchainImpl(walletAddress, params).catch((error) => {
     console.error('[AnswerService] mode onchain exception:', error);
+    return null;
   });
-  return Promise.resolve(null);
 }
 
 async function recordModeAnswerOnchainImpl(walletAddress, { primaryHash, answer, isCorrect, profile }) {
   try {
-    const session = await loadSession(walletAddress);
+    let session = await loadSession(walletAddress);
+
+    if (!session?.sessionKey) {
+      await startSession(walletAddress);
+      session = await loadSession(walletAddress);
+    }
+
     const sessionKey = session?.sessionKey;
     if (!sessionKey) return null;
+
+    const sessionKnown = await ensureSessionOnChain(sessionKey, { timeoutMs: 90_000 });
+    if (!sessionKnown) {
+      console.warn('[AnswerService] session not confirmed on-chain, skipping mode answer tx:', { walletAddress, sessionKey });
+      return null;
+    }
 
     const questionId = toQuestionId(primaryHash);
     const lockGranted = await claimOnchainSubmissionLock({ walletAddress, sessionKey, questionId });
@@ -262,6 +274,12 @@ async function recordOnchainWithHash(walletAddress, response, hash, guess) {
     const sessionKey = session?.sessionKey;
     if (!sessionKey) {
       console.warn('[AnswerService] still no sessionKey after auto-create, skipping onchain');
+      return null;
+    }
+
+    const sessionKnown = await ensureSessionOnChain(sessionKey, { timeoutMs: 90_000 });
+    if (!sessionKnown) {
+      console.warn('[AnswerService] session not confirmed on-chain, skipping classic answer tx:', { walletAddress, sessionKey });
       return null;
     }
 

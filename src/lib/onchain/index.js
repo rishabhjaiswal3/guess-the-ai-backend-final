@@ -133,6 +133,118 @@ function isNonceError(msg) {
 }
 
 const RECEIPT_WATCH_TIMEOUT_MS = Number(process.env.ONCHAIN_RECEIPT_TIMEOUT_MS || 120_000);
+const SESSION_CONFIRM_TIMEOUT_MS = Number(process.env.ONCHAIN_SESSION_CONFIRM_MS || 180_000);
+const EXPLORER_BASE_URL =
+  (process.env.ONCHAIN_EXPLORER_URL || "https://chainscan.0g.ai").replace(/\/+$/, "");
+
+/**
+ * sessionKey (lowercase) → Promise<boolean> that resolves true once the
+ * recordGameStart tx has been confirmed in a block (receipt.status === 'success').
+ * Awaiting this is reliable: it will not resolve true from pending RPC state.
+ */
+const pendingGameStarts = new Map();
+
+function normalizeSessionKey(sessionKey) {
+  return String(sessionKey || "").toLowerCase();
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isUnknownSessionError(result) {
+  const msg =
+    result?.error?.shortMessage ||
+    result?.error?.cause?.reason ||
+    result?.error?.message ||
+    "";
+  return String(msg).toLowerCase().includes("unknown session");
+}
+
+async function readSessionKnown(sessionKey) {
+  if (!publicClient || !EVENTS_CONTRACT_ADDRESS || !sessionKey) return false;
+  try {
+    return Boolean(
+      await publicClient.readContract({
+        address: EVENTS_CONTRACT_ADDRESS,
+        abi: eventsAbi,
+        functionName: "knownSessions",
+        args: [sessionKey]
+      })
+    );
+  } catch (error) {
+    console.warn("[onchain] knownSessions read failed:", error?.message || error);
+    return false;
+  }
+}
+
+/**
+ * Wait until recordGameStart is confirmed in a block (or timeout).
+ * Awaits the receipt promise stored in pendingGameStarts rather than polling
+ * knownSessions, which can return a false-positive on chains where eth_call
+ * includes pending-tx state.
+ */
+export async function ensureSessionOnChain(sessionKey, opts = {}) {
+  const key = normalizeSessionKey(sessionKey);
+  if (!key) return false;
+
+  // Fast path: already confirmed in a previous session's tracking cycle.
+  if (await readSessionKnown(key)) return true;
+
+  const pending = pendingGameStarts.get(key);
+  if (pending) {
+    // Await the receipt confirmation promise (true = confirmed, false = failed/timed out).
+    const confirmed = await pending.catch(() => false);
+    if (confirmed) return true;
+    // Receipt failed or timed out; fall through to polling as last resort.
+  }
+
+  // Fallback polling: covers sessions started before this server instance
+  // or when the receipt watcher itself timed out.
+  const timeoutMs = opts.timeoutMs ?? SESSION_CONFIRM_TIMEOUT_MS;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await readSessionKnown(key)) return true;
+    await sleep(4_000);
+  }
+
+  console.warn("[onchain] ensureSessionOnChain timed out", { sessionKey: key });
+  return false;
+}
+
+export function isOnchainEnabled() {
+  return Boolean(walletClient && publicClient);
+}
+
+export function getOperatorAddress() {
+  return account?.address || null;
+}
+
+export function getOnchainPublicConfig() {
+  return {
+    enabled: isOnchainEnabled(),
+    chainId: CHAIN_ID,
+    chainName: CHAIN_NAME,
+    currency: CHAIN_SYMBOL,
+    explorerUrl: EXPLORER_BASE_URL,
+    seasonId: DEFAULT_SEASON_ID,
+    operatorAddress: getOperatorAddress(),
+    contracts: {
+      events: EVENTS_CONTRACT_ADDRESS || null,
+      answerSubmissions: ANSWER_CONTRACT_ADDRESS || null,
+      leaderboard: LEADERBOARD_CONTRACT_ADDRESS || null
+    }
+  };
+}
+
+if (isOnchainEnabled()) {
+  console.log("[onchain] operator ready", {
+    operator: getOperatorAddress(),
+    events: EVENTS_CONTRACT_ADDRESS,
+    answers: ANSWER_CONTRACT_ADDRESS,
+    leaderboard: LEADERBOARD_CONTRACT_ADDRESS
+  });
+}
 
 /** Poll for receipt outside the nonce queue — never block API handlers. */
 function watchReceiptInBackground(hash, tag) {
@@ -223,8 +335,6 @@ export function deriveSessionKey(sessionId) {
   return keccak256(stringToBytes(sessionId));
 }
 
-// export const isOnchainEnabled = () => Boolean(walletClient && publicClient);
-
 export async function recordUserRegistration({ walletAddress, username }) {
   if (!walletAddress) return { skipped: true, reason: "wallet-required" };
 
@@ -242,13 +352,42 @@ export async function recordGameStart({ walletAddress, sessionKey }) {
     return { skipped: true, reason: "missing-params" };
   }
 
-  return write({
+  const key = normalizeSessionKey(sessionKey);
+  const writePromise = write({
     functionName: "recordGameStart",
     args: [walletAddress, sessionKey],
     tag: "recordGameStart",
     address: EVENTS_CONTRACT_ADDRESS,
     abi: eventsAbi
   });
+
+  // Store a receipt confirmation promise, not the broadcast promise.
+  // This is what ensureSessionOnChain awaits to avoid false-positives from
+  // RPC nodes that include pending-tx state in eth_call responses.
+  const confirmPromise = writePromise
+    .then(async (result) => {
+      if (!result?.hash || !publicClient) return false;
+      try {
+        const receipt = await publicClient.waitForTransactionReceipt({
+          hash: result.hash,
+          timeout: SESSION_CONFIRM_TIMEOUT_MS,
+          pollingInterval: 4_000
+        });
+        return receipt?.status === "success";
+      } catch {
+        return false;
+      }
+    })
+    .catch(() => false);
+
+  pendingGameStarts.set(key, confirmPromise);
+  confirmPromise.finally(() => {
+    if (pendingGameStarts.get(key) === confirmPromise) {
+      pendingGameStarts.delete(key);
+    }
+  });
+
+  return writePromise;
 }
 
 export async function recordGameEnd({
@@ -262,19 +401,47 @@ export async function recordGameEnd({
     return { skipped: true, reason: "missing-params" };
   }
 
-  return write({
+  const args = [
+    walletAddress,
+    sessionKey,
+    Boolean(completed),
+    Number(totalCorrect) || 0,
+    Number(currentStreak) || 0
+  ];
+
+  const sessionKnown = await ensureSessionOnChain(sessionKey);
+  if (!sessionKnown) {
+    return {
+      skipped: true,
+      reason: "session-start-not-confirmed",
+      sessionKey
+    };
+  }
+
+  let result = await write({
     functionName: "recordGameEnd",
-    args: [
-      walletAddress,
-      sessionKey,
-      Boolean(completed),
-      Number(totalCorrect) || 0,
-      Number(currentStreak) || 0
-    ],
+    args,
     tag: "recordGameEnd",
     address: EVENTS_CONTRACT_ADDRESS,
     abi: eventsAbi
   });
+
+  if (isUnknownSessionError(result)) {
+    const confirmed = await ensureSessionOnChain(sessionKey, {
+      timeoutMs: SESSION_CONFIRM_TIMEOUT_MS
+    });
+    if (confirmed) {
+      result = await write({
+        functionName: "recordGameEnd",
+        args,
+        tag: "recordGameEnd-retry",
+        address: EVENTS_CONTRACT_ADDRESS,
+        abi: eventsAbi
+      });
+    }
+  }
+
+  return result;
 }
 
 export async function recordAnswerSubmission({
@@ -346,11 +513,16 @@ export async function recordSeasonScore({
   const finalSeasonId =
     seasonId === undefined || seasonId === null ? DEFAULT_SEASON_ID : seasonId;
 
-  return write({
+  return writeNoWait({
     functionName: "setSeasonScore",
     args: [Number(finalSeasonId), walletAddress, Number(totalCorrect) || 0],
     tag: "setSeasonScore",
     address: LEADERBOARD_CONTRACT_ADDRESS,
     abi: leaderboardAbi
+  }).then((result) => {
+    if (result?.hash) {
+      watchReceiptInBackground(result.hash, "setSeasonScore");
+    }
+    return result;
   });
 }

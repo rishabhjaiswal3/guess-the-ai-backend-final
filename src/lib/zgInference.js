@@ -56,6 +56,24 @@ async function init() {
 
   const provider = new ethers.JsonRpcProvider(rpcUrl);
   const wallet = new ethers.Wallet(privateKey, provider);
+  const onchainKey = (process.env.ONCHAIN_PRIVATE_KEY || '').trim().replace(/^0x/i, '');
+  const zgKey = privateKey.replace(/^0x/i, '');
+  if (onchainKey && zgKey && onchainKey.toLowerCase() === zgKey.toLowerCase()) {
+    const allowSharedKey = String(process.env.ZG_ALLOW_SHARED_ONCHAIN_KEY || '')
+      .trim()
+      .toLowerCase() === 'true';
+
+    if (!allowSharedKey) {
+      throw new Error(
+        '[zgInference] ZG_PRIVATE_KEY matches ONCHAIN_PRIVATE_KEY; refusing 0G hints to protect game on-chain transaction nonce queue. Use a separate ZG_PRIVATE_KEY or set ZG_ALLOW_SHARED_ONCHAIN_KEY=true.'
+      );
+    }
+
+    console.warn(
+      '[zgInference] ZG_PRIVATE_KEY matches ONCHAIN_PRIVATE_KEY — 0G hint broker txs compete with game on-chain nonce queue'
+    );
+  }
+
   const broker = await createZGComputeNetworkBroker(wallet);
 
   // Discover provider for the requested model

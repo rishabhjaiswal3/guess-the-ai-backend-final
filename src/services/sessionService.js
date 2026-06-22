@@ -141,6 +141,11 @@ async function refreshSession(walletAddress, session) {
   return session;
 }
 
+// Maximum ms to wait for an onchain result before returning the HTTP response.
+// recordGameEnd must wait for recordGameStart to confirm (up to SESSION_CONFIRM_TIMEOUT_MS
+// on the chain side), so we give it a short window here and let the rest run in background.
+const ONCHAIN_RESPONSE_TIMEOUT_MS = 8_000;
+
 /**
  * End a game session
  * @param {string} walletAddress - User wallet
@@ -167,13 +172,35 @@ export async function endSession(walletAddress, options = {}) {
   // Get user stats for onchain recording
   const userStats = await getUserStats(walletAddress);
 
-  // Record to blockchain
-  const onchainResult = await recordGameEndOnchain({
+  // Give the onchain recording a short window to complete so we can include
+  // the tx hash in the response. If it takes longer (e.g. waiting for the
+  // recordGameStart receipt to confirm), let it run in the background.
+  const onchainPromise = recordGameEndOnchain({
     walletAddress,
     session,
     completed,
     stats: userStats
   });
+
+  const onchainResult = await Promise.race([
+    onchainPromise,
+    new Promise((resolve) => setTimeout(() => resolve(null), ONCHAIN_RESPONSE_TIMEOUT_MS))
+  ]);
+
+  if (!onchainResult) {
+    // Timed out — keep the promise alive in background for logging
+    onchainPromise
+      .then((result) => {
+        if (result?.error) {
+          console.error('[SessionService] Background onchain game end error:', result.error);
+        } else if (result?.hash) {
+          console.log('[SessionService] Background game end recorded onchain', { hash: result.hash, wallet: walletAddress });
+        }
+      })
+      .catch((error) => {
+        console.error('[SessionService] Background onchain game end exception:', error);
+      });
+  }
 
   return buildEndSessionResponse(session, userStats, onchainResult);
 }
