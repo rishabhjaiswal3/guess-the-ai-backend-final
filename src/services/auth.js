@@ -302,6 +302,11 @@ async function handleExistingUserLogin(context, userDoc, foundBy) {
   const token = await generateAuthToken({ _id: resolvedWallet, wallet: resolvedWallet, username });
   await writeCacheIfMissing(resolvedWallet, updatedUserDoc, username, context.now);
 
+  // Sync player registration on-chain on every login (fire-and-forget)
+  recordUserRegistration({ walletAddress: resolvedWallet, username }).catch((e) => {
+    console.error("onchain register error (existing user):", e);
+  });
+
   const walletType = resolveWalletType(context);
   const isGateUser = await ensureGateWalletUser(context, resolvedWallet, username, walletType);
   gateAuthLog("existing user login creating gate redis entry", { wallet: resolvedWallet, username, walletType });

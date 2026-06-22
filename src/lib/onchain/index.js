@@ -122,6 +122,23 @@ function dropNonce() {
   _localNonce = null;
 }
 
+/**
+ * Flatten all error fields into one string for pattern matching.
+ * Viem's ContractFunctionExecutionError puts "nonce too low: next nonce N"
+ * in the `details` field, NOT in `shortMessage`, so we must check all fields.
+ */
+function errorText(error) {
+  return [
+    error?.details,
+    error?.cause?.details,
+    error?.cause?.shortMessage,
+    error?.shortMessage,
+    error?.message
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
 function isNonceError(msg) {
   return (
     msg.includes("replacement transaction underpriced") ||
@@ -130,6 +147,24 @@ function isNonceError(msg) {
     msg.includes("nonce too low") ||
     msg.includes("already known")
   );
+}
+
+/**
+ * Parse "next nonce N" from the error and jump _localNonce directly to N.
+ * Avoids a re-fetch that could hit a load-balanced RPC node with stale state.
+ * Returns true if synced, false if the pattern wasn't found (caller should dropNonce).
+ */
+function syncNonceFromError(error) {
+  const text = errorText(error);
+  const match = text.match(/next nonce (\d+)/i);
+  if (match) {
+    const expected = Number(match[1]);
+    if (!isNaN(expected) && expected > 0) {
+      _localNonce = expected;
+      return true;
+    }
+  }
+  return false;
 }
 
 const RECEIPT_WATCH_TIMEOUT_MS = Number(process.env.ONCHAIN_RECEIPT_TIMEOUT_MS || 120_000);
@@ -302,17 +337,23 @@ async function writeNoWait({ functionName, args, tag, address, abi }) {
       const hash = await sendWith({ nonce, ...feeBump });
       return { hash };
     } catch (error) {
-      const msg = error?.shortMessage || error?.message || "";
+      const msg = errorText(error);
 
       if (isNonceError(msg) && account) {
-        dropNonce();
+        // Jump directly to the correct nonce from the error message rather than
+        // re-fetching, which could hit a load-balanced RPC node with stale state.
+        if (!syncNonceFromError(error)) {
+          dropNonce();
+        }
         try {
           const nonce = await acquireNonce();
           const feeBump = await getFeeBump(1.35);
           const hash = await sendWith({ nonce, ...feeBump });
           return { hash, retried: true };
         } catch (retryError) {
-          dropNonce();
+          if (!syncNonceFromError(retryError)) {
+            dropNonce();
+          }
           console.error(`[onchain] ${tag} retry failed`, retryError);
           return { error: retryError };
         }

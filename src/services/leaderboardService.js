@@ -7,6 +7,8 @@
 import { topAllTime } from '../lib/leaderboard.js';
 import { flushDirtyUsers } from '../lib/docCache.js';
 import { flushGateUsers, getGateWalletLeaderboard } from './gate.js';
+import { users } from '../lib/mongo.js';
+import { recordSeasonScore } from '../lib/onchain/index.js';
 
 /**
  * Get all-time leaderboard with pagination
@@ -22,7 +24,26 @@ export async function getAllTimeLeaderboard({ limit = 10, page = 1, currentWalle
     console.warn('[LeaderboardService] Flush failed:', err);
   });
 
+  // Sync caller's current score to the on-chain leaderboard contract (fire-and-forget)
+  if (currentWallet) {
+    syncWalletScoreOnchain(currentWallet).catch(err => {
+      console.warn('[LeaderboardService] Onchain score sync error:', err?.message || err);
+    });
+  }
+
   return await topAllTime(limit, page, currentWallet);
+}
+
+async function syncWalletScoreOnchain(walletAddress) {
+  const userDoc = await users.findOne(
+    { walletAddress },
+    { projection: { correctAnswers: 1 } }
+  );
+  if (!userDoc || userDoc.correctAnswers == null) return;
+  const result = await recordSeasonScore({ walletAddress, totalCorrect: userDoc.correctAnswers });
+  if (result?.error) {
+    console.warn('[LeaderboardService] Onchain season score failed:', result.error?.shortMessage || result.error?.message);
+  }
 }
 
 /**
