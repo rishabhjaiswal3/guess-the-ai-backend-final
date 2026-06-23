@@ -20,6 +20,7 @@ import {
   generateCardFlipProbabilities
 } from './percentageService.js';
 import { attachContestRewardToResponse } from './highwayHustleContestService.js';
+import { awardGuessTheAiKultPoints } from './kultPointsAwardService.js';
 
 const LABEL_TOPUP_BATCH = Math.max(Number(process.env.GAME_LABEL_POOL_TOPUP || 2000), 100);
 const MAX_POOL_ATTEMPTS = 5;
@@ -474,7 +475,13 @@ function buildModeAnswer(mode, results, score, profile = null, extra = {}) {
 
 async function buildModeAnswerWithContest(walletAddress, mode, results, score, profile = null, extra = {}) {
   const response = buildModeAnswer(mode, results, score, profile, extra);
-  return await attachContestRewardToResponse(response, walletAddress);
+  const rewardAwareResponse = await attachContestRewardToResponse(response, walletAddress);
+  rewardAwareResponse.kultPointsAward = await awardGuessTheAiKultPoints(
+    walletAddress,
+    score?.delta ?? 0,
+    { mode }
+  );
+  return rewardAwareResponse;
 }
 
 function normalizeSelectedSet(selectedHashes) {

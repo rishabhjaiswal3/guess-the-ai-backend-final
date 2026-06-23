@@ -224,14 +224,24 @@ export async function ensureSessionOnChain(sessionKey, opts = {}) {
   if (!key) return false;
 
   // Fast path: already confirmed in a previous session's tracking cycle.
-  if (await readSessionKnown(key)) return true;
+  if (await readSessionKnown(key)) {
+    console.log("[onchain] ensureSessionOnChain: fast path confirmed", { sessionKey: key });
+    return true;
+  }
 
   const pending = pendingGameStarts.get(key);
   if (pending) {
+    console.log("[onchain] ensureSessionOnChain: awaiting receipt promise", { sessionKey: key });
     // Await the receipt confirmation promise (true = confirmed, false = failed/timed out).
     const confirmed = await pending.catch(() => false);
-    if (confirmed) return true;
+    if (confirmed) {
+      console.log("[onchain] ensureSessionOnChain: receipt confirmed", { sessionKey: key });
+      return true;
+    }
+    console.warn("[onchain] ensureSessionOnChain: receipt promise resolved false, falling back to polling", { sessionKey: key });
     // Receipt failed or timed out; fall through to polling as last resort.
+  } else {
+    console.warn("[onchain] ensureSessionOnChain: no pending promise found, starting poll (server restart?)", { sessionKey: key });
   }
 
   // Fallback polling: covers sessions started before this server instance

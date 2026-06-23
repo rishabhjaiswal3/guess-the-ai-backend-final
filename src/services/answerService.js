@@ -16,6 +16,7 @@ import { recordAnswerSubmissionHash, recordSeasonScore, ensureSessionOnChain } f
 import { toQuestionId, extractTransactionHash } from '../utils/crypto.js';
 import { publishDaAnswerGatewayEvent } from './daGateway.js';
 import { attachContestRewardToResponse } from './highwayHustleContestService.js';
+import { awardGuessTheAiKultPoints } from './kultPointsAwardService.js';
 
 /**
  * Process a user's answer submission
@@ -45,6 +46,11 @@ export async function processAnswer(params) {
   await updateGateStats(walletAddress, response);
 
   const rewardAwareResponse = await attachContestRewardToResponse(response, walletAddress);
+  rewardAwareResponse.kultPointsAward = await awardGuessTheAiKultPoints(
+    walletAddress,
+    response.correct ? 1 : 0,
+    { mode: 'classic' }
+  );
 
   // On-chain writes must not block the answer response (see shared nonce queue).
   void recordOnchainWithHash(walletAddress, response, hash, guess).catch((error) => {
@@ -175,7 +181,7 @@ async function recordModeAnswerOnchainImpl(walletAddress, { primaryHash, answer,
     const sessionKey = session?.sessionKey;
     if (!sessionKey) return null;
 
-    const sessionKnown = await ensureSessionOnChain(sessionKey, { timeoutMs: 90_000 });
+    const sessionKnown = await ensureSessionOnChain(sessionKey, { timeoutMs: 30_000 });
     if (!sessionKnown) {
       console.warn('[AnswerService] session not confirmed on-chain, skipping mode answer tx:', { walletAddress, sessionKey });
       return null;
@@ -261,6 +267,7 @@ async function recordDaAnswerEvent({ walletAddress, hash, guess, isCorrect, late
 
 /** Record answer to blockchain (async; do not await from processAnswer). */
 async function recordOnchainWithHash(walletAddress, response, hash, guess) {
+  console.log('[AnswerService] onchain recording started:', { walletAddress, correct: response.correct, imageId: response.imageId ?? hash });
   try {
     let session = await loadSession(walletAddress);
 
@@ -277,7 +284,7 @@ async function recordOnchainWithHash(walletAddress, response, hash, guess) {
       return null;
     }
 
-    const sessionKnown = await ensureSessionOnChain(sessionKey, { timeoutMs: 90_000 });
+    const sessionKnown = await ensureSessionOnChain(sessionKey, { timeoutMs: 30_000 });
     if (!sessionKnown) {
       console.warn('[AnswerService] session not confirmed on-chain, skipping classic answer tx:', { walletAddress, sessionKey });
       return null;
